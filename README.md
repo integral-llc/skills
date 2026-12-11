@@ -35,7 +35,7 @@ Skills can be invoked via slash commands in Claude Code (e.g., `/implement-a-prd
 Clone this repo and add the path to your Claude Code settings:
 
 ```bash
-git clone git@github.com:integral-llc/skills.git ~/.claude/skills
+git clone git@github.com:<owner>/skills.git ~/.claude/skills
 ```
 
 Then add to `~/.claude/settings.json`:
