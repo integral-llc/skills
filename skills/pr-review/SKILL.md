@@ -3,9 +3,10 @@ name: pr-review
 description: >
   Evidence-based code review of a GitHub PR. Validates PR prerequisites, CI status and
   log sanity, technical rules (scope, diff coverage ~95%, single-responsibility, no side
-  effects, DRY, ≤30-line methods, ≤4 positional args), system seams, and the security
-  (incl. LLM/agent surface and CI supply chain), data handling and dependency checks,
-  then writes review comments tagged [r]equired / [o]ptional / [f]uture / [c]uriosity.
+  effects, DRY, ≤30-line methods, ≤4 positional args), system seams, structural
+  regressions measured with bmu (complexity, CRAP, import cycles, dependency rule,
+  hotspots), and the security (incl. LLM/agent surface and CI supply chain), data
+  handling and dependency checks, then writes review comments tagged [r]equired / [o]ptional / [f]uture / [c]uriosity.
   Use when the user says "review this PR", "review PR 123", "security review of this
   PR", "/pr-review", or asks for a code review of a pull request. Docs-only or proposal
   PRs need a design-doc review instead.
@@ -46,12 +47,14 @@ A review is only worth the reviewer's grounding in the codebase. Generic finding
 ("violates DRY", "consider extracting") get ignored; a finding that names the sibling
 that already solves this gets fixed. Spend the first pass reading, not commenting.
 
-Collect once, before reading anything, so no phase goes back to the network:
+Collect once, before reading anything, so no phase goes back to the network. Type the
+scratch dir out where it says `<scratch dir>`: outside bypass mode the permission check
+refuses a command with a shell variable in it.
 
 ```bash
-S=<scratch dir>
-gh pr view  <PR> --json title,body,author,files,headRefName,baseRefName,closingIssuesReferences > $S/meta.json
-gh pr diff  <PR> > $S/pr.diff            # whole diff, read it end to end first
+gh pr view  <PR> --json title,body,author,files,headRefName,baseRefName,closingIssuesReferences > <scratch dir>/meta.json
+# whole diff, read it end to end first
+gh pr diff  <PR> > <scratch dir>/pr.diff
 gh pr view  <PR> --json commits          # per-commit intent; review in order if authored that way
 gh pr checks <PR>                        # what CI actually says right now
 gh api repos/<o>/<r>/pulls/<PR>/comments # existing inline threads, yours and the bots'
@@ -79,7 +82,15 @@ Then:
    blocker and a Protocol mismatch will reach production silently.
 5. **Read prior threads on the same files.** The comments you collected above, and the
    same for any predecessor PR. Do not re-raise a resolved point; do correct a bot that
-   got it wrong.
+   got it wrong. "Predecessor" includes every PR below this one in a stack and every open
+   PR named in the issue's "Depends on": fetch their human threads with the same
+   `gh api .../pulls/<n>/comments` call. A forward instruction found there ("when we add
+   X, do Y") that this diff does not honour is a `[r]`, cited with the thread link.
+   If you keep a memory note of each reviewer's recurring rules (for example
+   `reviewer_<login>_rules.md`), load the note of each human reviewer on the PR (and of
+   the author's usual reviewers when reviewing your own diff), and walk the diff against
+   every rule in it. A rule the diff breaks is a finding with the earlier thread as its
+   evidence.
 6. **Establish the baseline.** Run the test suite on the **base branch** before running it
    on the PR. A worktree is the cheap way (`git worktree add --detach <dir> <base>`).
    Without this you cannot tell an introduced failure from a pre-existing one, and
@@ -100,7 +111,8 @@ Then:
 Check, in order. One comment per finding, one location per repeated pattern.
 
 Splitting, single behavior, DRY and argument count are recommendations; only high-impact
-problems are requirements. Those checks therefore default to `[o]` and become `[r]` only when a concrete defect follows from them (a bug, a divergence
+problems are requirements. Those checks therefore default to `[o]` and become `[r]` only
+when a concrete defect follows from them (a bug, a divergence
 between copies, a caller that already passed arguments in the wrong order).
 
 | # | Check | Action if fail |
@@ -128,7 +140,14 @@ its acceptance criteria as a list. For each one, name the test that proves it. A
 with no test is `[r]`, and a criterion the diff does not touch at all is the finding that
 matters most, because it is the one nobody notices until the feature is called done.
 
-If the PR closes no ticket, the scope line in its description is the list.
+If the PR closes no ticket but refers to one ("Refs #N", one PR of a stack), the issue
+is still the yardstick. The description's scope line says which part of the issue this
+PR delivers; it never replaces the issue's own rules for that part. Read the issue's
+pseudocode, policy sketches, entity shapes and named identifiers, and compare the diff
+against them in a table (issue says / diff does / disclosed in the PR body?). An
+undisclosed difference on a security rule (a perimeter, an owner check, an action
+name) is `[r]`. A disclosed one is `[c]` asking the reviewer to confirm it. Only when
+no issue exists at all is the description's scope line the list.
 
 ### T2 - measure the diff, not the repo
 
@@ -157,6 +176,15 @@ code departs from an existing convention IS the finding.** If the author had to 
 same question the comment is pre-empting. Either match the sibling (Phase 0.5 step 2), or
 move the rationale into the PR description where it can be argued, not into the file where
 it hardens. "There is no convention yet" is a valid answer, but check first.
+
+Search for the tell before reading, so it is not left to attention:
+
+```bash
+git diff origin/<base>...<head-sha> -U0 | rg '^\+' | rg -n -i "unlike |instead of |rather than |not a (permission|route|role)|no (route|role|caller) (requires|holds|uses)|deliberately|on purpose|for now|until "
+```
+
+Every hit is read and either becomes a T10 finding or is dropped with a reason in the
+working notes.
 
 ### T11 - producer and consumer
 
@@ -209,7 +237,7 @@ any PR that touches persistence, background work, streaming, or a request path.
 | S5 | Lifecycle and teardown | Background tasks cancelled and awaited on shutdown; pools closed; a `while True` that never returns is not a shutdown path |
 | S6 | Scale | N+1 across a page; unbounded read; an extra round trip per row; a count query that duplicates the page query |
 | S7 | Failure surfacing | An error path that degrades to an empty result, a truncated list, or a stream that never closes. Every degradation needs a visible surface and a must-fail test |
-| S8 | Entry-point matrix | The invariant this PR adds, is it enforced on *every* way in (REST, WS/SSE, scheduled sweep, CLI, direct store call)? One shared resolution function, not a check per route |
+| S8 | Entry-point matrix | The invariant this PR adds, is it enforced on *every* way in (REST, WS/SSE, scheduled sweep, CLI, direct store call)? One shared resolution function, not a check per route. Includes the write side: `rg` every constructor or insert of the rows the rule reads, and ask whether each create path enforces the same rule. A caller who can create what the rule then refuses them (a board in a workspace they were removed from) is a finding |
 | S9 | Test strength | Would the test fail if the code were wrong? See below |
 | S10 | Observability | A new path, job, or failure mode can be seen working in production: a structured log with the ids needed to trace it, a metric or status field for the thing an on-call person will ask about. A background loop with no heartbeat or counter is invisible until a user reports it |
 
@@ -268,6 +296,96 @@ Ask these only where the diff touches that stack. They are the ones that actuall
 | TypeScript / React | A new object or function identity in a prop or a dependency array; state derived on every render instead of memoised; an effect with no cleanup; `any` hiding a shape that changed on the wire; accessibility regressions: an interactive element with no label, a click handler on a non-button, a dialog that does not trap and restore focus, a control unreachable by keyboard |
 | SQL and migrations | Index for the query as written (leading column, sort direction); migration reversible and safe while old pods still run (S4); constraint the code assumes actually declared; DDL that takes a long lock on a big table: `CREATE INDEX` without `CONCURRENTLY`, `ADD COLUMN` with a volatile default, `ALTER COLUMN TYPE`, adding a `NOT NULL` or FK without `NOT VALID` then `VALIDATE` |
 
+## Phase 1f - Structural signals (bmu)
+
+`bmu` (BobsMyUncle, an open-source structural-analysis CLI, on PATH) measures the code
+structure of TypeScript, Python and Elixir. If it is not installed, the line below says
+`bmu: not installed` and the review goes on without M findings; never report that as
+clean. Every M check is **diff-scoped**: only what the PR added or made worse counts, and
+debt already on the base branch is never a finding on this PR.
+
+Not optional on a TypeScript, Python or Elixir diff: only the user's explicit word skips it,
+and the working notes then say `bmu: skipped (user)`. A "high-level, specifics to follow"
+round still runs it.
+
+Run it in its own detached worktree of the PR head. bmu writes `.bmu/` (SQLite state and
+config) into the root it runs in, and that must not land in a checkout someone works in.
+The worktree also keeps local untracked files out: bmu analyses every untracked file in the
+root it runs in, so run in place, a loose script in your checkout reads as a "new" finding
+on the PR.
+
+Each block below is one Bash call, with the scratch dir typed out where it says
+`<scratch dir>`: outside bypass mode the permission check refuses any command with a shell
+variable in it ("can't be checked before it runs"), and any command that changes directory
+and then runs git. Neither shell state nor a `cd` is relied on between calls, so the git
+work runs first, from your checkout, and every bmu call starts with its own `cd`.
+
+```bash
+git worktree add --detach <scratch dir>/bmu <head-sha>
+git diff --name-only origin/<base>...<head-sha> > <scratch dir>/changed.txt
+# the list as JSON for M2, on stdin: jq --rawfile trips the dangerous-flag check outside bypass mode
+jq -R -s 'split("\n")' <scratch dir>/changed.txt > <scratch dir>/changed.json
+```
+
+```bash
+cd <scratch dir>/bmu
+[ -f bmu.config.yaml ] || bmu init               # repo-declared layers win; otherwise inferred, local only
+bmu diff                                         # M1, M3, M4: "+" new, "▲" worse (was N)
+bmu hotspots --top 15 | rg -F -f <scratch dir>/changed.txt  # M5
+```
+
+Plain `bmu diff` compares against the merge base with the first of `origin/main`, `main`,
+`origin/master`, `master`, `origin/develop`, `develop` that exists. When the PR's base is
+anything else, a stacked PR above another branch above all, that base would pull the whole
+stack below into this PR's findings: run `git merge-base origin/<base> <head-sha>` on its own and
+pass the hash it prints, typed out, `bmu diff <hash>`. bmu takes a ref as is, so
+`bmu diff origin/<base>` compares against the branch tip, and a command substitution is
+refused by the permission check outside bypass mode.
+
+For M2, run T2's coverage command inside `<scratch dir>/bmu`. bmu reads `coverage.xml` and
+`coverage/lcov.info` at the root only. In a monorepo the reports land in each service
+folder, bmu finds none, emits no CRAP finding at all, and the M2 filter prints nothing,
+which looks exactly like a clean pass. List each touched service's report under
+`coverage: {reports: [...]}` in `.bmu/config.yaml` (merged over a committed
+`bmu.config.yaml`; the list replaces the defaults; set the key once, a duplicate key makes
+the file unparseable). Then:
+
+```bash
+cd <scratch dir>/bmu
+bmu scan > /dev/null
+bmu doctor | rg 'coverage:'                      # "0 files measured" = M2 did not run
+bmu findings --all --json | cat <scratch dir>/changed.json - | jq -r -s '.[0] as $f | .[1][] | select(.rule == "crap" and (.file | IN($f[]))) | .message'
+bmu explain <file>                               # per-member line range, cc, cov, CRAP: the evidence
+```
+
+If `bmu doctor` lists the report but still says 0 files measured, the report's paths do
+not resolve to the worktree (a `<source>` of `/app` from a container run, say): rerun the
+coverage command from the service folder so the report carries absolute paths. M2 with 0
+files measured did not run: record `CRAP: no coverage`, never "clean".
+
+| # | Signal | Finding |
+|---|--------|---------|
+| M1 | Cyclomatic complexity over 15, new or worse (React handlers and effects count separately, so a component's number is its render body) | `[o] <fn> complexity <N> (was <M>). Extract <the branch group>`. Becomes `[r]` only through M2 or T2: an untested branch |
+| M2 | CRAP over 30 (`cc² × (1 − cov)³ + cc`) on a member whose lines the diff touches | Folds into the T2 comment for that range, with the CRAP number as its weight. `[r]` when the PR added the member or raised its cc; `[f]` when the complexity was already there and the PR only touched it |
+| M3 | Import cycle the PR closes (type-only imports excluded) | `[r] <file>:L<n> closes <a> -> <b> -> <a>. Move <shared piece> down, or invert the dependency`. Before `[r]`, confirm the edge runs at load time: an import inside a function or a `TYPE_CHECKING` block is `[c]` |
+| M4 | Dependency Rule: an inner layer importing an outer one | A layer the repo committed in `bmu.config.yaml`: `[r]`. A layer `bmu init` inferred: `[o]` naming the sibling that keeps the direction, or `[c]` when no sibling settles it |
+| M5 | Hotspot: the PR raises complexity in a top-15 file by churn × complexity | `[o]` put the new logic in its own unit instead of growing the file; `[f]` for the hotspot's own refactor. Never `[r]` |
+
+`bmu diff` only reports complexity over 15, so a function that rises below the
+threshold produces no M1 finding. bmu reads only TypeScript/JavaScript, Python and
+Elixir, and skips every other file without a word, so an empty `bmu diff` on a Go,
+Swift or Rust change means unmeasured, not clean. Clean up with `git worktree remove --force <scratch dir>/bmu`.
+
+Record the outcome as one line, in the working notes and in the message that hands the
+review back to the user (never in the PR comments):
+
+```
+bmu: <N> new, <N> worse | CRAP: clean (<N> files measured), <N> found (<M> files measured) or no coverage | hotspots: <changed files in the top 15, or none> | kept: <finding - reason>
+bmu: n/a (<language>)
+bmu: not installed
+bmu: skipped (user)
+```
+
 ## Evidence rule - prove it before posting
 
 **Every `[r]` needs evidence a reader can check.** A review that is right but unproven
@@ -310,10 +428,10 @@ Staging (high-level changes first, specifics only once the main scope is met) is
 - **A redesign is on the table.** A `[r]` would move, replace, or delete the code that
   the line-level findings sit on, so those findings would be void after the fix.
 
-When splitting, the first round carries T1, T9-T12, S1-S8, S10 and all of D1-D11 (a
-security finding is never held: held is shipped if the PR merges first), and its summary
+When splitting, the first round carries T1, T9-T12, S1-S8, S10, M3, M4 and all of D1-D11
+(a security finding is never held: held is shipped if the PR merges first), and its summary
 says that line-level comments follow once the design settles. Everything else, including
-S9, T13 and C1-C3, goes in the next round.
+S9, T13, M1, M2, M5 and C1-C3, goes in the next round.
 
 Before holding anything, check it against the `[r]` fixes: a finding on the same lines
 or the same state as a required fix always goes out now, or the author reworks those
@@ -372,6 +490,7 @@ Examples:
 [c] worker.py:L55 - why `time.sleep(0.1)` here?
 [o] handler.py - 6 positional args. `org_id, user_id` always travel together, group those as `Owner`; the rest as kwargs.
 [r] rules.py:L30 - `>` to `>=` keeps test_rules.py green. Add the boundary case.
+[r] models/board.py:L4 - imports services.sharing, which imports models.board: new cycle. Move `ShareScope` into models.
 ```
 
 ## Verdict criterion
@@ -391,7 +510,8 @@ leak into the PR.
 1. **Working notes** (yours, never posted): the risk-ordered reading plan with which files
    were read in full and which were skimmed, every candidate finding with the evidence that
    settles it, including the ones you disproved and the threads you checked and dropped,
-   the re-review thread status table, and any CI false positive for the retro. This is what
+   the re-review thread status table, the bmu line from Phase 1f, and any CI false positive
+   for the retro. This is what
    makes the next round cheap and what stops you re-raising a point the author has already answered.
 2. **The comments** (the author's): only what survived the evidence rule, in the shape
    below. Run them through `pr-post-comments` to post.
@@ -436,8 +556,8 @@ Omit empty sections.
 ## Reviewing your own diff
 
 Same tables, same evidence rule. Bot reviewers (Copilot, CodeQL) catch patterns; they
-do not model a person. T9-T13, S1-S10 and D1-D11 are what a teammate will raise, and
-C1-C3 is what the person deploying it will.
+do not model a person. T9-T13, S1-S10, M1-M5 and D1-D11 are what a teammate will raise,
+and C1-C3 is what the person deploying it will.
 
 ## Boundaries
 
@@ -446,6 +566,6 @@ C1-C3 is what the person deploying it will.
   request from the user in the current conversation.
 - Output is comments ready to paste into the PR, posted only through `pr-post-comments`,
   and only after the user approves the drafts.
-- Numeric thresholds (~95% diff coverage, 30 lines, 4 args) are **guidance** - flag, don't auto-block on small overruns.
+- Numeric thresholds (~95% diff coverage, 30 lines, 4 args, complexity 15, CRAP 30) are **guidance** - flag, don't auto-block on small overruns.
 - Never raise PR size, line count, or splitting the PR up, in any round or any section.
 - Severity is the `[r] [o] [f] [c]` tags and nothing else: no emoji markers, no blocker/nit vocabulary.
