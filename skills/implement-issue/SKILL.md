@@ -7,7 +7,7 @@ description: Implement a GitHub issue with principal-engineer-grade code quality
 
 This skill takes a GitHub issue (number, URL, or "the issue about X") and produces production-grade implementation. The issue - including its comment thread, linked issues, and referenced PRs - is the spec. The output must read like it was written by a principal engineer with 20 years of experience, not an LLM, not a junior, not a "good enough" mid-level.
 
-You may skip steps if the project context is already known or if the user explicitly tells you to.
+You may skip steps if the project context is already known or if the user explicitly tells you to. Phase 5.1 step 7 (bmu) is the exception: known context never skips it, only the user's explicit word does, and the hand-back then says `bmu: skipped (user)`.
 
 ---
 
@@ -30,6 +30,8 @@ Hard limits, no exceptions without the user saying so:
 Effort is scaled to the issue, not to this document. A typo fix does not get a risk assessment. A schema migration does. Read the issue, pick the weight, and say which you picked.
 
 If the minimal fix is genuinely wrong - it papers over a real defect, or the third copy of the same bug is the signal to extract - say that in one or two sentences, give the user the small version and the larger option, and let them choose. Do not silently build the larger one.
+
+The same rule runs the other way. A gap that leaves the issue's core guarantee doing nothing in a default deployment (the rule never fires because the rows it reads do not exist yet, a flag that defaults off empties it) is not a smaller version of the change, it is an empty one. It goes to the user as a question before coding, never into the PR body as a "known gap" or a "deploy" note.
 
 ## Second Directive: DRY, SOLID and GoF Are Paramount Inside That Scope
 
@@ -102,6 +104,8 @@ Issues are rarely self-contained. Pull in:
 
 - **Linked/parent/child issues and tracking lists.** Checkbox lists of `#123` references in the body are sub-tasks; confirm which ones are in your scope.
 - **Referenced PRs.** A closed PR referencing this issue is a prior attempt. Read its diff and its review comments - that is the fastest way to learn what the reviewers will reject.
+- **Open PRs this work depends on or stacks on, and sibling PRs in the same area.** Every issue in "Depends on", every PR in the stack below this branch, and recent PRs touching the same packages. Read their *human* review threads, resolved and open. Collect two things: rules the reviewer applies (they will apply them to this PR too), and forward instructions aimed at later work ("when we add X, do Y", "we should do the same in the other service"). A forward instruction is a requirement of this issue, same weight as the body.
+- **Reviewer rules memory.** If you keep a memory note of each reviewer's recurring rules (for example `reviewer_<login>_rules.md`), load the note of every likely reviewer (the CODEOWNERS of the touched paths, the reviewers of the PRs above). Each rule that touches the planned change becomes a line in the acceptance criteria of 2.1.
 - **Cross-referenced timeline events.**
 
 ```bash
@@ -244,6 +248,7 @@ Most security defects are not sloppy code. They are correct code built on a wron
 - **What actions does it permit?** Read versus write versus delete, and on whose records.
 - **What must stay hidden** - secrets, tokens, PII, other tenants' rows, internal errors that describe the schema to a caller.
 - **What business rule governs it** that a reader of the code would not guess.
+- **Which writes create the state this rule reads?** For every new access or validity rule, `rg` the constructors and inserts of every model the check reads (`WorkspaceBoard(`, `insert(BoardAccess)`), and list each write path. A rule enforced on read but not on the create path lets a caller write what they can then never read, or write into a place they are no longer allowed in. Each write path gets the same refusal, or a named reason it does not need one, and a test.
 
 Where the answer is not in the issue, in the thread, or in the existing code, ask. A guess here produces code that passes every test and still violates policy.
 
@@ -267,9 +272,24 @@ The alignment is short, not a design document: name the mechanism you intend, th
 
 A mechanism the reviewer meets for the first time in the diff is an argument you scheduled for the worst possible moment.
 
+**Spec deviation register (hard gate).** When the issue carries pseudocode, a policy sketch, an entity shape, a field list or named identifiers (`resource.owner_id`, `{type}:share`, `home_tenant_id`), that sketch is the spec, not decoration. Before the first edit, diff your design against it and list every difference:
+
+| Issue says | Design does | Why | Reviewer rule or thread it touches |
+|---|---|---|---|
+
+A difference resolved by following a different source (a proposal doc, a sibling's pattern) still goes on the list; two sources that disagree are an open question, not a free choice. Show the table to the user and get a yes per row before coding. An empty table is fine and gets said out loud. The approved rows go into the PR body (Phase 6) as "Differs from #N".
+
 ### 2.7 - Branch Before You Edit
 
 Create a working branch off the default branch before the first edit, named to the repo's convention (check `git branch -a` for the house style; common forms are `fix/<n>-slug`, `feat/<slug>`).
+
+Then, still before the first edit, record the untracked files that are already lying around, so step 7 of 5.1 can tell them apart from the ones this task creates:
+
+```bash
+mkdir -p .bmu && echo '*' > .bmu/.gitignore && git ls-files --others --exclude-standard > .bmu/untracked-start.txt
+```
+
+The `.gitignore` of `*` keeps all of `.bmu/` (this list, and the bmu state step 7 adds) out of git and out of every untracked listing.
 
 Verify which branch you are actually on at commit time - a shared worktree can be switched under you. Never commit or push without an explicit instruction from the user, and never merge a PR.
 
@@ -463,6 +483,39 @@ After implementation, run EVERY quality gate that exists in the project. Do not 
 5. **Build** - Run the build. It must succeed.
    - `npm run build` / `cargo build` / `go build ./...` / `dotnet build`
 6. **Security tooling the repo already has** - run it now rather than letting CI find it after you have handed the work back. Whatever is configured: secret scanning (`gitleaks`, `detect-secrets`, the pre-commit hook), dependency audit (`npm audit`, `pip-audit`, `cargo audit`, `govulncheck`), SAST (CodeQL, `bandit`, `gosec`, `semgrep`). Finding it here costs minutes; finding it in review or production costs a great deal more.
+7. **Structural regressions (bmu)** - the M1-M5 structural checks `pr-review` runs (Phase 1f), cleared before a reviewer sees them. If `bmu` is not on PATH, say so on the bmu line (`bmu: not installed`) instead of dropping the step. Run from the repo root after the tests in step 4 have written a coverage report (`pytest --cov=<pkg> --cov-report=xml`, `vitest run --coverage --coverage.reporter=lcov`):
+   ```bash
+   # bmu state stays out of git, with no quoted path for the permission check to refuse
+   mkdir -p .bmu && echo '*' > .bmu/.gitignore
+   [ -f .bmu/untracked-start.txt ] || echo MISSING untracked baseline .bmu/untracked-start.txt
+   [ -f bmu.config.yaml ] || [ -f .bmu/config.yaml ] || bmu init
+   # untracked files older than the task
+   git ls-files --others --exclude-standard | grep -xF -f .bmu/untracked-start.txt > .bmu/loose.txt
+   touch .bmu/config.yaml && yq -i '.exclude = ((.exclude // []) + (load_str(".bmu/loose.txt") | split("\n") | map(select(. != ""))) | unique)' .bmu/config.yaml
+   bmu diff                                         # M1, M3, M4: complexity > 15, import cycles, layer violations
+   # merge base to working tree: origin/<default>...HEAD would miss the uncommitted edits
+   git diff --name-only --merge-base origin/<default> > .bmu/changed.txt
+   # plus files this task created
+   git ls-files --others --exclude-standard | grep -vxF -f .bmu/untracked-start.txt >> .bmu/changed.txt
+   # the list as JSON for the CRAP filter, on stdin: jq --rawfile trips the dangerous-flag check outside bypass mode
+   jq -R -s 'split("\n")' .bmu/changed.txt > .bmu/changed.json
+   bmu hotspots --top 15 | rg -F -f .bmu/changed.txt   # M5: changed files among the top 15 by churn x complexity
+   bmu scan > /dev/null
+   bmu doctor | rg 'coverage:'                      # "0 files measured" means the CRAP filter below saw no coverage
+   bmu findings --all --json | cat .bmu/changed.json - | jq -r -s '.[0] as $f | .[1][] | select(.rule == "crap" and (.file | IN($f[]))) | .message'   # M2
+   ```
+   Plain `bmu diff` compares against the merge base with the first of `origin/main`, `main`, `origin/master`, `master`, `origin/develop`, `develop` that exists. When that is not the default branch (a stale `main` next to a live `master`, say), run `git merge-base origin/<default> HEAD` on its own and pass the hash it prints, typed out: `bmu diff <hash>`. bmu takes a ref as is, so `bmu diff origin/<default>` would compare against the branch tip, and a command substitution is refused by the permission check outside bypass mode.
+
+   bmu analyses every untracked file too, so a loose script in the checkout shows up in `bmu diff` as "new" (a stray `scripts/watch_pr.py` reads as `1 new, complexity 17`). The baseline from 2.7 keeps those files out: they go into bmu's `exclude`, which every bmu command honours, and out of `changed.txt`, while files this task created stay in both. If the baseline is missing (2.7 skipped, a resumed session), write `.bmu/untracked-start.txt` now by hand: `git ls-files --others --exclude-standard`, minus every file this task created. Never go on without it - the loose files then count against this diff, or the task's own new files drop out of the CRAP and hotspot checks.
+
+   bmu only picks up `coverage.xml` and `coverage/lcov.info` at the repo root. In a monorepo the tests write their reports inside each service folder, bmu finds none, emits no CRAP finding at all, and the filter prints nothing - which looks exactly like a pass. List the report of every service the diff touches in `.bmu/config.yaml` (bmu merges it over a committed `bmu.config.yaml`, so it works either way; the list replaces the defaults; set the key once, a duplicate key makes the file unparseable), then rerun `bmu scan`:
+   ```yaml
+   coverage:
+     reports: [<service-a>/coverage.xml, <service-b>/coverage/lcov.info]
+   ```
+   If `bmu doctor` lists the report but still says 0 files measured, the report's paths do not resolve to the checkout (a `<source>` of `/app` from a container run, say): rerun the tests locally from the service folder so the report carries absolute paths. A CRAP check with 0 files measured did not run: fix the config or report `CRAP: no coverage`, never "clean".
+
+   Done when `bmu diff` shows 0 new and 0 worse, coverage is measured and no CRAP line names a function this diff added or made more complex, and no file the hotspot line lists grew by logic that could live in its own unit. Clear CRAP with tests for the uncovered branches, a cycle by moving the shared piece down a layer, complexity by extracting, and hotspot growth by putting the new logic in its own unit. A finding you keep goes in the hand-back with its reason. bmu reads only TypeScript/JavaScript, Python and Elixir, and skips other files without a word: when the diff touches none of those, report `bmu: n/a (<language>)`, never "clean". Every outcome lands on the bmu line of the Output's toolchain results.
 
 ### 5.2 - The 99% Rule
 
@@ -498,12 +551,17 @@ Read your own diff as if you're reviewing someone else's PR. Check for:
 - [ ] No changes to files outside the scope of this issue
 - [ ] Every public function/method has documentation if the project convention requires it
 - [ ] Test coverage exists for every new code path that matters (critical paths, error paths, edge cases)
+- [ ] bmu (5.1 step 7) ran with coverage measured: 0 new, 0 worse, no CRAP on a function this diff added or made more complex, no hotspot file grown by logic that belongs in its own unit - or every finding kept is named with its reason
 - [ ] Every new file, type, interface, and parameter maps to an acceptance criterion that fails without it
 - [ ] No abstraction with a single implementation, no config flag with a single value, no extension point nobody extends
 - [ ] The diff is the smallest one that passes the criteria - re-read it and delete what the issue did not ask for
 - [ ] No knowledge duplicated by this diff: no rule, constant, validation, query shape, or message now living in two places
 - [ ] Nothing you touched carries a second reason to change, and no conditional-on-type chain was left where polymorphism belongs
 - [ ] Any mechanism decision from 2.6 was aligned before the code existed, not revealed by the diff
+- [ ] Every row of the spec deviation register was approved, and nothing in the diff differs from the issue's sketch without a row
+- [ ] Every rule in the loaded reviewer-rules memories was checked against the diff, and every forward instruction from the PRs below in the stack is honoured
+- [ ] No comment or docstring explains why this code departs from a convention or the spec; that rationale goes in the PR body for the reviewer to accept or reject
+- [ ] Every write path that creates state the new rule reads enforces the rule too, and a test proves the refused write leaves nothing behind
 - [ ] Control flow a reader would not expect is named at the line where it happens, not only in a docstring or the PR description
 - [ ] Every stand-in in the new tests has a stated gap, and the abnormal-termination path is covered against something real
 - [ ] Where the problem is a known pattern (Strategy, Adapter, Factory, Decorator, Repository), that pattern is used by name rather than hand-rolled
@@ -522,7 +580,7 @@ Stop at a working tree that is green. Commits, pushes, PRs, issue comments, and 
 When the user does ask:
 
 - **Commit** with the repo's message convention. Reference the issue in the commit body (`Refs #<n>`), not in the subject. Commit only the files this issue touched - no planning artifacts, no agent configs, no unrelated fixes. No AI or tool attribution, ever.
-- **PR body**: put `Closes #<n>` in the PR description only if the user wants auto-close on merge. Keep the description short and scaled to the diff. If the change settled a mechanism from 2.6, put it in one sentence near the top, in the reviewer's terms: where the work runs, what stops it, what happens when that path fails.
+- **PR body**: put `Closes #<n>` in the PR description only if the user wants auto-close on merge. Keep the description short and scaled to the diff. If the change settled a mechanism from 2.6, put it in one sentence near the top, in the reviewer's terms: where the work runs, what stops it, what happens when that path fails. List each approved row of the spec deviation register as "Differs from #N: X, because Y".
 - **Issue comment or board status**: only on explicit instruction. Draft it, show it, post it after approval.
 - **Never merge the PR.** Get it green, report status, stop.
 
@@ -553,8 +611,8 @@ When implementation is complete, present to the user:
 1. **Issue** - `<owner>/<repo>#<number>` and its title, so it is on the record which spec you built against.
 2. **Acceptance criteria table** - each criterion from Phase 2.1 with its evidence: passing test name, command output, or observed behavior. Anything not met is listed as not met.
 3. **Summary of changes** - What was built, which files were created/modified.
-4. **Toolchain results** - Output of formatter, linter, type checker, tests, build. All green or explain why not.
-5. **Design decisions** - Any architectural choices you made that weren't specified in the issue, with rationale.
+4. **Toolchain results** - Output of formatter, linter, type checker, tests, build. All green or explain why not. bmu always gets its own line, never folded into "all green": `bmu: <N> new, <N> worse | CRAP: clean (<N> files measured), <N> found (<M> files measured) or no coverage | hotspots: <changed files in the top 15, or none> | kept: <finding - reason>`, or `bmu: n/a (<language>)`, `bmu: not installed`, or `bmu: skipped (user)`.
+5. **Design decisions** - Any architectural choices you made that weren't specified in the issue, with rationale, and the spec deviation register with the user's answer per row.
 6. **Thread items not implemented** - Requests that came up in the comments and were deliberately left out, with why.
 7. **Known limitations** - Anything the issue asked for that you couldn't fully deliver, and why.
 8. **Follow-up suggestions** - Things that should be done next but were out of scope, phrased as candidate new issues.

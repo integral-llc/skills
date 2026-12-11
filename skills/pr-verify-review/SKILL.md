@@ -24,9 +24,8 @@ Pairs with `pr-review` (the original review and its checklist),
 `pr-address-review` (the same loop from the author's side). Uses a personal
 voice skill for every body when one is installed.
 
-```bash
-POST=~/.claude/skills/pr-post-comments/scripts/post_pr_comments.py  # adjust if installed elsewhere
-```
+The posting driver lives at `~/.claude/skills/pr-post-comments/scripts/post_pr_comments.py`; adjust the
+path in the commands below if pr-post-comments is installed elsewhere.
 
 ## Hard stops
 
@@ -35,15 +34,20 @@ POST=~/.claude/skills/pr-post-comments/scripts/post_pr_comments.py  # adjust if 
 - NEVER merge. NEVER approve or request changes unless the user asks for it
   in this conversation - report a recommendation instead.
 - NEVER post or resolve without one explicit go on the exact drafts (Step 6).
-- Every comment and reply goes through `$POST` in the background. Nothing else
+- Every comment and reply goes through the posting driver in the background. Nothing else
   creates comments: no direct `gh api` calls, no `gh pr comment`, no loop.
 - A reply or a resolve click is not a fix. Only the code at head counts.
 - No babysitting. One pass, report, done.
 
 ## Step 0 - Pin the PR, the account, and past rounds
 
+Every command here names its values in angle brackets - `<PR>`, `<owner>`, `<repo>`,
+`<scratch dir>`, `<head>`, `<thread id>` - and you type the value out in place of each.
+Never set a shell variable for one: outside bypass mode the permission check refuses any
+command with a variable in it ("can't be checked before it runs").
+
 ```bash
-gh pr view $PR --json number,url,author,headRefName,headRefOid,baseRefName,state,mergeable,commits
+gh pr view <PR> --json number,url,author,headRefName,headRefOid,baseRefName,state,mergeable,commits
 ```
 
 - Account: `ME` is `gh api user --jq .login`. If the repo needs a different
@@ -59,21 +63,21 @@ gh pr view $PR --json number,url,author,headRefName,headRefOid,baseRefName,state
 Check out the head in a scratch worktree for running tests:
 
 ```bash
-git fetch origin pull/$PR/head:pr-$PR-verify
-git worktree add $S/pr-$PR pr-$PR-verify
+git fetch origin pull/<PR>/head:pr-<PR>-verify
+git worktree add <scratch dir>/pr-<PR> pr-<PR>-verify
 ```
 
 ## Step 1 - Collect your comments and what happened to them
 
 ```bash
-gh api graphql -F owner=$OWNER -F repo=$REPO -F pr=$PR -f query='
+gh api graphql -F owner=<owner> -F repo=<repo> -F pr=<PR> -f query='
 query($owner:String!,$repo:String!,$pr:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$pr){
   reviewThreads(first:100){nodes{id isResolved isOutdated path line originalLine
     comments(first:50){nodes{databaseId createdAt body url author{login}
       originalCommit{oid} commit{oid}}}}}
   reviews(last:50){nodes{databaseId state body createdAt commit{oid} author{login}}}
   comments(last:100){nodes{databaseId body createdAt url author{login}}}
-}}}' > $S/threads.json
+}}}' > <scratch dir>/threads.json
 ```
 
 Keep every thread `ME` started or commented in, plus `ME`'s review bodies and
@@ -147,9 +151,27 @@ git diff <reviewed>..head -- . ':!<lockfiles>'       # full delta
   or a shared helper - trace every caller, not just the one the comment was about.
 - Tests deleted, skipped, loosened (exact assertion turned into `in`, a
   `pytest.skip`, a widened tolerance) in the delta: always a finding.
-- CI: `gh pr checks $PR`. Green is not proof - open the test job logs and look
+- CI: `gh pr checks <PR>`. Green is not proof - open the test job logs and look
   for 0 collected, skipped suites, `continue-on-error`. A red check is only
   the author's if it isn't also red on base.
+- Structural signals (bmu), whenever the delta touches TypeScript, Python or
+  Elixir: run pr-review's Phase 1f in a scratch worktree of head, against the
+  merge base with the current base branch, all of it - `bmu diff`, hotspots,
+  coverage configured per service, `bmu doctor` showing files measured, the
+  CRAP filter. Run its bash blocks as written, one Bash call each, with
+  `<head-sha>` the head SHA from Step 0, `<base>` the current base branch, and
+  `<scratch dir>` the scratch path, each typed out, never a shell variable:
+  outside bypass mode the permission check refuses any command with one in it,
+  and the blocks are laid out so no `cd` comes before git. They make their own
+  `bmu` worktree, separate from Step 0's. An M finding no earlier round raised
+  is a new finding for this round, tagged per pr-review's M table. An M finding
+  you raised before is verified like any comment: `bmu explain <file>` shows
+  whether the cc or CRAP actually dropped. Not optional: only the user's
+  explicit word skips it. Same line format as pr-review, carried into Step 6:
+  `bmu: <N> new, <N> worse | CRAP: clean (<N> files measured), <N> found (<M> files measured) or no coverage | hotspots: <...> | kept: <...>`,
+  `bmu: n/a (<language>)` for a delta with none of those languages,
+  `bmu: not installed`, or `bmu: skipped (user)`. 0 files measured is
+  `CRAP: no coverage`, never clean.
 
 Every regression is a new finding, tagged per pr-post-comments
 (`[r]` blocks merge, `[o]`, `[f]`, `[c]`). Don't re-raise anything a bot
@@ -184,11 +206,11 @@ Voice rules on top of pr-post-comments Step 3:
 - No tag on thread replies, a tag on every new inline finding.
 - No process narration, no em dashes, no So/Okay/Well/Yeah openers.
 
-Write `$S/followup.json` (replies first, then new findings, in file order) and
+Write `<scratch dir>/followup.json` (replies first, then new findings, in file order) and
 lint it:
 
 ```bash
-python3 "$POST" $OWNER/$REPO $PR $S/followup.json --commit <head> --check
+python3 ~/.claude/skills/pr-post-comments/scripts/post_pr_comments.py <owner>/<repo> <PR> <scratch dir>/followup.json --commit <head> --check
 ```
 
 ## Step 5 - Recommendation
@@ -211,6 +233,7 @@ Show the user:
 2. New findings from Step 3, tagged.
 3. Every body, bare text, not in a blockquote.
 4. The recommendation.
+5. The bmu line from Step 3.
 
 Wait for an explicit go. Edits: apply, re-run `--check`, show only what changed.
 
@@ -219,13 +242,13 @@ Wait for an explicit go. Edits: apply, re-run `--check`, show only what changed.
 Post in the background (`run_in_background: true`):
 
 ```bash
-python3 "$POST" $OWNER/$REPO $PR $S/followup.json --commit <head>
+python3 ~/.claude/skills/pr-post-comments/scripts/post_pr_comments.py <owner>/<repo> <PR> <scratch dir>/followup.json --commit <head>
 ```
 
 Resolve the approved threads - only threads `ME` started:
 
 ```bash
-gh api graphql -f query='mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}' -f id=$TID --jq '.data.resolveReviewThread.thread.isResolved'
+gh api graphql -f query='mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}' -f id=<thread id> --jq '.data.resolveReviewThread.thread.isResolved'
 ```
 
 ## Step 8 - Report and clean up
@@ -233,7 +256,7 @@ gh api graphql -f query='mutation($id:ID!){resolveReviewThread(input:{threadId:$
 - Posted count vs planned, with links from the driver log. Failed posts by number.
 - Threads resolved, threads left open and why.
 - The recommendation again.
-- `git worktree remove $S/pr-$PR && git branch -D pr-$PR-verify`.
+- `git worktree remove <scratch dir>/pr-<PR> && git branch -D pr-<PR>-verify`.
 - Update (or create) the project memory note for this PR: round number, what's
   solved, what's still open, what was conceded. The next round starts there.
 
